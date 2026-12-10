@@ -27,6 +27,10 @@ A habit tracker for Android — fully offline, dark UI, built with Kotlin + Jetp
 - Location via `LocationManager` (no Google Play Services)
 - Prayer times computed on-device
 
+## Fonts
+
+The splash screen uses **Poppins** (Bold + Medium). Download them free from [Google Fonts — Poppins](https://fonts.google.com/specimen/Poppins) and place the files in `app/src/main/res/font/` as `poppins_bold.ttf` and `poppins_medium.ttf`.
+
 ## Install
 
 Grab the APK from the [latest Release](../../releases) and install it on your phone. Or open this project in Android Studio and press **Run**.

@@ -1,0 +1,26 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Trackero "T", recoded from scratch. Clean and bold: a white
+         crossbar, and the stem is the tallest (teal) bar, flanked by
+         the red and orange bars. Every corner sits inside the safe
+         zone, so no launcher can clip it. Straight lines only. -->
+    <!-- Crossbar of the T -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,34h48v14h-48z" />
+    <!-- Red bar -->
+    <path
+        android:fillColor="#E53935"
+        android:pathData="M30,62h14v14h-14z" />
+    <!-- Teal stem of the T -->
+    <path
+        android:fillColor="#00897B"
+        android:pathData="M47,48h14v28h-14z" />
+    <!-- Orange bar -->
+    <path
+        android:fillColor="#FB8C00"
+        android:pathData="M64,56h14v20h-14z" />
+</vector>

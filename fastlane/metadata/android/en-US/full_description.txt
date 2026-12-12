@@ -14,4 +14,4 @@ Features:
 • Backup and restore to a single file
 • Dark UI, built with Kotlin and Jetpack Compose
 
-Built by Huzafa Hyder, University of Lahore (Sargodha Campus).
+Built by Huzafa Hyder.

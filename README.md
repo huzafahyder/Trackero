@@ -39,7 +39,7 @@ Grab the APK from the [latest Release](../../releases) and install it on your ph
 
 Version 1.0.3 — in daily testing on a real phone.
 
-Built by [Huzafa Hyder](https://www.linkedin.com/in/huzafa-hyder) — BSC Computer Science, University of Lahore (Sargodha Campus).
+Built by [Huzafa Hyder](https://www.linkedin.com/in/huzafa-hyder).
 
 ## License
 

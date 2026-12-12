@@ -1,0 +1,17 @@
+Trackero is a fully offline habit tracker for Android. No account, no sign-in, no cloud — everything stays on your phone.
+
+Check in your daily tasks, track the five prayers with on-device prayer times and reminders, count your steps automatically, log your mood, and watch your streaks and completion stats build up week by week.
+
+Features:
+• Daily tasks with per-day scheduling, streaks, skip-a-day and counters (e.g. glasses of water)
+• Prayer tracking with calculated prayer times, custom offsets and notifications
+• Automatic step counting from your phone's step sensor, with week and month graphs
+• Mood logging with a 7-day graph
+• GPS auto check-in for places like university, work and gym
+• Home-screen widget — check in without opening the app
+• Per-habit reminders
+• Stats: completion ring, streaks, steps and counter graphs
+• Backup and restore to a single file
+• Dark UI, built with Kotlin and Jetpack Compose
+
+Built by Huzafa Hyder, University of Lahore (Sargodha Campus).

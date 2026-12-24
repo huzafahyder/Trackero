@@ -7,11 +7,11 @@ A habit tracker for Android — fully offline, dark UI, built with Kotlin + Jetp
 ## What it does
 
 - **Today screen** — check in tasks, prayers, and steps for the day, with a progress header
-- **Stats** — week/month graphs, completion ring, per-habit bars, streaks, steps history
-- **Counters** — any task can count how many times it was done today (e.g. litres of water), with its own graph in Stats
+- **Stats** — week/month graphs, completion ring, per-habit bars, steps history
+- **Counters** — any task can count per day with its own unit (hours of sleep, litres of water), with its own graph in Stats
 - **Per-day scheduling** — tasks only on the days they apply to, so a weekend off never breaks a streak
 - **Skip a day** — a skipped day is neutral: no streak break, no completion penalty
-- **GPS auto check-in** — places like university, work, or gym ask "You're near X — check in?" (offline, no Play Services)
+- **GPS auto check-in** — places like university, work, or gym ask "You're near X — check in?" (offline, no Play Services); saved places are editable
 - **Prayer times** — calculated on-device (Karachi method, 18°), with notifications and per-prayer time offsets; can be switched off
 - **Steps** — hardware step counter, all day, even with the app closed
 - **Mood** — log how the day felt, with a 7-day mood graph
@@ -37,7 +37,7 @@ Grab the APK from the [latest Release](../../releases) and install it on your ph
 
 ## Status
 
-Version 1.0.3 — in daily testing on a real phone.
+Version 1.0.7 — in daily testing on a real phone.
 
 Built by [Huzafa Hyder](https://www.linkedin.com/in/huzafa-hyder).
 

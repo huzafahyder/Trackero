@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.trackerov1"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.3"
+        versionCode = 2
+        versionName = "1.0.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

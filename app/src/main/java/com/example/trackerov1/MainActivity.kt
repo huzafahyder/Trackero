@@ -21,6 +21,8 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -134,7 +136,8 @@ data class CheckItem(
     val skippedDays: Set<Long> = emptySet(),  // days marked "skip" — neutral, no streak break
     val reminderMinutes: Int? = null,  // daily reminder time, minutes since midnight (null = none)
     val isCounter: Boolean = false,  // count how many times a day, instead of once
-    val counts: Map<Long, Int> = emptyMap()  // day -> times done (counter tasks only)
+    val counts: Map<Long, Int> = emptyMap(),  // day -> count (counter tasks only)
+    val unit: String = "times"  // what one count means: times, hours, litres...
 )
 
 // A saved place: when you're inside its radius, the app asks to check in.
@@ -185,12 +188,6 @@ fun previousApplicableDay(from: Long, applicableDays: Set<Int>, skippedDays: Set
     return d
 }
 
-fun nextApplicableDay(from: Long, applicableDays: Set<Int>, skippedDays: Set<Long> = emptySet()): Long {
-    var d = from
-    while (!appliesOn(d, applicableDays, skippedDays)) d += 1
-    return d
-}
-
 // Streak ending today (or the last day it applies, if today isn't done yet).
 // Only counts days the task applies to, so weekends off don't break it.
 // Skipped days are neutral — they don't break the streak either.
@@ -207,25 +204,6 @@ fun currentStreak(days: Set<Long>, applicableDays: Set<Int>, skippedDays: Set<Lo
         day = previousApplicableDay(day - 1, applicableDays, skippedDays)
     }
     return streak
-}
-
-// Longest run of consecutive days it applies to, ever.
-fun bestStreak(days: Set<Long>, applicableDays: Set<Int>, skippedDays: Set<Long> = emptySet()): Int {
-    if (applicableDays.isEmpty() || days.isEmpty()) return 0
-    var best = 0
-    for (d in days) {
-        val prev = previousApplicableDay(d - 1, applicableDays, skippedDays)
-        if (prev !in days) {
-            var len = 0
-            var cur = d
-            while (cur in days) {
-                len++
-                cur = nextApplicableDay(cur + 1, applicableDays, skippedDays)
-            }
-            if (len > best) best = len
-        }
-    }
-    return best
 }
 
 // How many days it applies to inside a range (for the completion %).
@@ -266,9 +244,8 @@ fun hasLocationPermission(context: Context): Boolean {
         ) == PackageManager.PERMISSION_GRANTED
 }
 
-// Gets one location fix: last-known first, otherwise one fresh GPS fix.
-// Fully offline — uses the phone's GPS, no internet, no Play Services.
-fun getCurrentLocation(context: Context, onLocation: (Location?) -> Unit) {
+// Best last-known location across GPS + network, or null.
+fun bestLastKnownLocation(context: Context): Location? {
     val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     var best: Location? = null
     for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
@@ -279,29 +256,83 @@ fun getCurrentLocation(context: Context, onLocation: (Location?) -> Unit) {
             // No location permission.
         }
     }
-    if (best != null) {
-        onLocation(best)
+    return best
+}
+
+// Gets one location fix. A fresh last-known (under 2 minutes old) is
+// used straight away; otherwise it asks GPS + network for a new fix
+// and waits up to timeoutMs, falling back to last-known.
+// (The old version always trusted last-known, which can be hours old
+// in the background — that's why place check-in only worked sometimes.)
+// Fully offline — uses the phone's GPS, no internet, no Play Services.
+fun getCurrentLocation(
+    context: Context,
+    timeoutMs: Long = 10000,
+    onLocation: (Location?) -> Unit
+) {
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    val lastKnown = bestLastKnownLocation(context)
+    val freshEnough = lastKnown != null &&
+        System.currentTimeMillis() - lastKnown.time < 2 * 60 * 1000L
+    if (freshEnough) {
+        onLocation(lastKnown)
         return
     }
-    try {
-        lm.requestSingleUpdate(
-            LocationManager.GPS_PROVIDER,
-            object : LocationListener {
-                override fun onLocationChanged(location: Location) {
-                    onLocation(location)
-                }
-
-                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-                override fun onProviderEnabled(provider: String) {}
-                override fun onProviderDisabled(provider: String) {}
-            },
-            null
-        )
-    } catch (e: SecurityException) {
-        onLocation(null)
-    } catch (e: IllegalArgumentException) {
-        onLocation(null)
+    var done = false
+    val handler = Handler(Looper.getMainLooper())
+    var listener: LocationListener? = null
+    fun finish(loc: Location?) {
+        if (done) return
+        done = true
+        handler.removeCallbacksAndMessages(null)
+        val l = listener
+        if (l != null) {
+            try {
+                lm.removeUpdates(l)
+            } catch (e: Exception) {
+                // Already removed.
+            }
+        }
+        onLocation(loc ?: lastKnown)
     }
+    val locListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            finish(location)
+        }
+
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
+    }
+    listener = locListener
+    var requested = false
+    for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+        try {
+            if (lm.isProviderEnabled(provider)) {
+                lm.requestLocationUpdates(provider, 0L, 0f, locListener, Looper.getMainLooper())
+                requested = true
+            }
+        } catch (e: SecurityException) {
+            // No location permission.
+        } catch (e: IllegalArgumentException) {
+            // Provider doesn't exist on this phone.
+        }
+    }
+    if (!requested) {
+        onLocation(lastKnown)
+        return
+    }
+    handler.postDelayed({ finish(null) }, timeoutMs)
+}
+
+// True when the location is inside the place's radius. The GPS
+// accuracy counts a little (up to 50 m) so a slightly fuzzy fix
+// indoors still counts. It only ever asks — never checks in silently.
+fun isNearPlace(loc: Location, place: Place): Boolean {
+    val results = FloatArray(1)
+    Location.distanceBetween(loc.latitude, loc.longitude, place.lat, place.lng, results)
+    val margin = if (loc.hasAccuracy()) loc.accuracy.coerceAtMost(50f) else 0f
+    return results[0] <= place.radius + margin
 }
 
 // Pulls coordinates out of a pasted Google Maps link.
@@ -811,33 +842,34 @@ class LocationCheckReceiver : BroadcastReceiver() {
         scheduleNextBackgroundCheck(context)
         val places = loadPlaces(context)
         if (places.isEmpty()) return
-        val today = todayDay()
-        // Last-known location only: we're in the background.
-        val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        var best: Location? = null
-        for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+        // Fresh fix, not just last-known: last-known can be hours old
+        // in the background, which is why this only worked sometimes.
+        // goAsync keeps the process alive while the fix comes in.
+        val pending = goAsync()
+        getCurrentLocation(context, timeoutMs = 8000) { loc ->
             try {
-                val loc = lm.getLastKnownLocation(provider)
-                if (loc != null && (best == null || loc.time > best.time)) best = loc
-            } catch (e: SecurityException) {
-                // No location permission.
-            }
-        }
-        val loc = best ?: return
-        val results = FloatArray(1)
-        // Only notify once per place per day.
-        val notified = prefs.getStringSet("notified_places", emptySet())?.toMutableSet()
-            ?: mutableSetOf()
-        for (place in places) {
-            if (place.lastAskedDay == today) continue
-            val key = "${place.name}|$today"
-            if (key in notified) continue
-            Location.distanceBetween(loc.latitude, loc.longitude, place.lat, place.lng, results)
-            if (results[0] <= place.radius) {
-                showNearPlaceNotification(context, place)
-                notified.add(key)
-                prefs.edit().putStringSet("notified_places", notified).apply()
-                break
+                // Ignore a stale fix: it doesn't say where you are now.
+                if (loc != null &&
+                    System.currentTimeMillis() - loc.time < 10 * 60 * 1000L
+                ) {
+                    val today = todayDay()
+                    // Only notify once per place per day.
+                    val notified = prefs.getStringSet("notified_places", emptySet())
+                        ?.toMutableSet() ?: mutableSetOf()
+                    for (place in places) {
+                        if (place.lastAskedDay == today) continue
+                        val key = "${place.name}|$today"
+                        if (key in notified) continue
+                        if (isNearPlace(loc, place)) {
+                            showNearPlaceNotification(context, place)
+                            notified.add(key)
+                            prefs.edit().putStringSet("notified_places", notified).apply()
+                            break
+                        }
+                    }
+                }
+            } finally {
+                pending.finish()
             }
         }
     }
@@ -983,7 +1015,9 @@ class MainActivity : ComponentActivity() {
             val counter = if (item.isCounter) "1" else "0"
             val counts = item.counts.entries.sortedBy { it.key }
                 .joinToString(",") { "${it.key}:${it.value}" }
-            "${item.name}|${item.category}|$days|$checked|$skipped|$reminder|$counter|$counts"
+            val unit = item.unit.replace("|", " ").replace(";;", " ")
+                .trim().ifBlank { "times" }
+            "${item.name}|${item.category}|$days|$checked|$skipped|$reminder|$counter|$counts|$unit"
         }
         context.getSharedPreferences("trackero", Context.MODE_PRIVATE)
             .edit().putString("items_v2", text).apply()
@@ -1030,7 +1064,8 @@ class MainActivity : ComponentActivity() {
                             } else null
                         }.toMap()
                     } else emptyMap()
-                    CheckItem(p[0], p[1], days, checked, skipped, reminder, isCounter, counts)
+                    val unit = if (p.size >= 9 && p[8].isNotBlank()) p[8] else "times"
+                    CheckItem(p[0], p[1], days, checked, skipped, reminder, isCounter, counts, unit)
                 } else null
             }
         }
@@ -1115,6 +1150,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Self-heal the automation every time the app opens: if the
+        // phone killed the background-check alarm chain, restart it,
+        // and re-arm prayer + task-reminder alarms. (A dead chain is
+        // why automation sometimes stopped until the app was opened.)
+        val bootPrefs = getSharedPreferences("trackero", Context.MODE_PRIVATE)
+        if (bootPrefs.getBoolean("bg_check", false)) setBackgroundCheck(this, true)
+        schedulePrayerAlarms(this)
+        scheduleAllTaskReminders(this)
         setContent {
             // Dark UI, always on.
             Trackerov1Theme(darkTheme = true) {
@@ -1396,7 +1439,7 @@ class MainActivity : ComponentActivity() {
                     cancelTaskReminder(context, item.name)
                     persistItems()
                 }
-                val editTask: (CheckItem, String, Set<Int>, Boolean) -> Unit = { old, name, days, isCounter ->
+                val editTask: (CheckItem, String, Set<Int>, Boolean, String) -> Unit = { old, name, days, isCounter, unit ->
                     val i = items.indexOf(old)
                     if (i >= 0) {
                         // If the name changed, move the reminder to the new name.
@@ -1404,7 +1447,10 @@ class MainActivity : ComponentActivity() {
                             cancelTaskReminder(context, old.name)
                             scheduleTaskReminder(context, name, old.reminderMinutes)
                         }
-                        items[i] = old.copy(name = name, days = days, isCounter = isCounter)
+                        items[i] = old.copy(
+                            name = name, days = days,
+                            isCounter = isCounter, unit = unit.ifBlank { "times" }
+                        )
                         persistItems()
                     }
                 }
@@ -1439,15 +1485,10 @@ class MainActivity : ComponentActivity() {
                             if (loc == null) {
                                 locationStatus = "Couldn't get your location. Turn on GPS and try again."
                             } else {
-                                val results = FloatArray(1)
                                 var found: Place? = null
                                 for (place in places) {
                                     if (place.lastAskedDay == today) continue
-                                    Location.distanceBetween(
-                                        loc.latitude, loc.longitude,
-                                        place.lat, place.lng, results
-                                    )
-                                    if (results[0] <= place.radius) {
+                                    if (isNearPlace(loc, place)) {
                                         found = place
                                         break
                                     }
@@ -1516,6 +1557,13 @@ class MainActivity : ComponentActivity() {
                                 onAddPlace = { place ->
                                     places.add(place)
                                     persistPlaces()
+                                },
+                                onEditPlace = { old, updated ->
+                                    val i = places.indexOf(old)
+                                    if (i >= 0) {
+                                        places[i] = updated
+                                        persistPlaces()
+                                    }
                                 },
                                 onDeletePlace = { place ->
                                     places.remove(place)
@@ -1633,7 +1681,7 @@ fun MainScreen(
     onToggle: (CheckItem) -> Unit,
     onAddTask: (String, Set<Int>) -> Unit,
     onDeleteTask: (CheckItem) -> Unit,
-    onEditTask: (CheckItem, String, Set<Int>, Boolean) -> Unit,
+    onEditTask: (CheckItem, String, Set<Int>, Boolean, String) -> Unit,
     onSkipTask: (CheckItem) -> Unit,
     onSetReminder: (CheckItem, Int?) -> Unit,
     onSetSteps: (Int) -> Unit,
@@ -1653,6 +1701,7 @@ fun MainScreen(
     onSetMood: (Int) -> Unit,
     onCheckNow: () -> Unit,
     onAddPlace: (Place) -> Unit,
+    onEditPlace: (Place, Place) -> Unit,
     onDeletePlace: (Place) -> Unit,
     backupMessage: String,
     onBackup: () -> Unit,
@@ -1728,6 +1777,7 @@ fun MainScreen(
                     locationStatus = locationStatus,
                     onCheckNow = onCheckNow,
                     onAddPlace = onAddPlace,
+                    onEditPlace = onEditPlace,
                     onDeletePlace = onDeletePlace
                 )
                 else -> ContactPage(
@@ -1768,7 +1818,7 @@ fun TodayPage(
     onToggle: (CheckItem) -> Unit,
     onAddTask: (String, Set<Int>) -> Unit,
     onDeleteTask: (CheckItem) -> Unit,
-    onEditTask: (CheckItem, String, Set<Int>, Boolean) -> Unit,
+    onEditTask: (CheckItem, String, Set<Int>, Boolean, String) -> Unit,
     onSkipTask: (CheckItem) -> Unit,
     onSetReminder: (CheckItem, Int?) -> Unit,
     onSetCount: (CheckItem, Int) -> Unit,
@@ -1916,6 +1966,7 @@ fun TodayPage(
                     name = task.name,
                     streak = currentStreak(task.checkedDays, task.days, task.skippedDays),
                     count = count,
+                    unit = effectiveUnit(task),
                     color = LogoOrange,
                     onIncrement = { onSetCount(task, count + 1) },
                     onLongPress = { taskToEdit = task },
@@ -2229,8 +2280,8 @@ fun TodayPage(
             isSkipped = selectedDay in itemToEdit.skippedDays,
             currentCount = itemToEdit.counts[selectedDay] ?: 0,
             onDismiss = { taskToEdit = null },
-            onSave = { name, days, isCounter ->
-                onEditTask(itemToEdit, name, days, isCounter)
+            onSave = { name, days, isCounter, unit ->
+                onEditTask(itemToEdit, name, days, isCounter, unit)
                 taskToEdit = null
             },
             onDelete = {
@@ -2369,6 +2420,19 @@ fun BubbleRow(
 }
 
 
+// The unit a counter shows. Sleep always counts hours: any counter
+// with "sleep" in its name shows hours, unless a custom unit was set.
+fun effectiveUnit(item: CheckItem): String =
+    if (item.unit == "times" && item.name.contains("sleep", ignoreCase = true)) {
+        "hours"
+    } else {
+        item.unit
+    }
+
+// "1 hour", "8 hours", "1 time", "3 times" — drops the trailing s for one.
+fun unitForCount(unit: String, count: Int): String =
+    if (count == 1 && unit.endsWith("s")) unit.dropLast(1) else unit
+
 // A check-in that counts how many times a day, instead of once.
 // Big count badge, tap the row (or +) to count one more, "−" to take
 // one back, hold to edit. The badge pops and a beam sweeps on each tap.
@@ -2377,6 +2441,7 @@ fun CounterRow(
     name: String,
     streak: Int,
     count: Int,
+    unit: String,
     color: Color,
     onIncrement: () -> Unit,
     onLongPress: (() -> Unit)?,
@@ -2452,8 +2517,7 @@ fun CounterRow(
                         when {
                             skipped -> "Skipped today — tap to un-skip"
                             count == 0 -> "$streak-day streak · not yet today"
-                            count == 1 -> "$streak-day streak · 1 time today"
-                            else -> "$streak-day streak · $count times today"
+                            else -> "$streak-day streak · $count ${unitForCount(unit, count)} today"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -2584,7 +2648,7 @@ fun EditTaskDialog(
     isSkipped: Boolean,
     currentCount: Int,
     onDismiss: () -> Unit,
-    onSave: (String, Set<Int>, Boolean) -> Unit,
+    onSave: (String, Set<Int>, Boolean, String) -> Unit,
     onDelete: () -> Unit,
     onSkip: () -> Unit,
     onSetReminder: (Int?) -> Unit,
@@ -2593,6 +2657,7 @@ fun EditTaskDialog(
     var name by remember { mutableStateOf(item.name) }
     var selectedDays by remember { mutableStateOf(item.days) }
     var isCounter by remember { mutableStateOf(item.isCounter) }
+    var unit by remember { mutableStateOf(effectiveUnit(item)) }
     var count by remember { mutableStateOf(currentCount) }
     val context = LocalContext.current
 
@@ -2659,6 +2724,18 @@ fun EditTaskDialog(
                         Switch(
                             checked = isCounter,
                             onCheckedChange = { isCounter = it }
+                        )
+                    }
+                    // Unit: what one count means (times, hours, litres...).
+                    // Sleep counts hours, water counts litres, and so on.
+                    if (isCounter) {
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedTextField(
+                            value = unit,
+                            onValueChange = { unit = it },
+                            label = { Text("Unit (e.g. times, hours, litres)") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
                         )
                     }
                     Spacer(Modifier.height(16.dp))
@@ -2752,7 +2829,10 @@ fun EditTaskDialog(
                             Button(
                                 onClick = {
                                     if (name.isNotBlank() && selectedDays.isNotEmpty()) {
-                                        onSave(name.trim(), selectedDays, isCounter)
+                                        onSave(
+                                            name.trim(), selectedDays, isCounter,
+                                            unit.trim().ifBlank { "times" }
+                                        )
                                     }
                                 },
                                 enabled = name.isNotBlank() && selectedDays.isNotEmpty(),
@@ -2913,24 +2993,6 @@ fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
             Spacer(Modifier.height(10.dp))
         }
 
-        Spacer(Modifier.height(12.dp))
-        SectionTitle("Streaks", LogoRed)
-        Spacer(Modifier.height(8.dp))
-        items.forEach { item ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(item.name, style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "${currentStreak(item.checkedDays, item.days, item.skippedDays)} days · best ${bestStreak(item.checkedDays, item.days, item.skippedDays)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-        }
-
         Spacer(Modifier.height(20.dp))
         SectionTitle("Steps", LogoRed)
         Spacer(Modifier.height(8.dp))
@@ -2966,7 +3028,7 @@ fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
                 val totalCount = (from..today).sumOf { item.counts[it] ?: 0 }
                 val avgCount = if (daysBack + 1 == 0) 0 else totalCount / (daysBack + 1)
                 Text(
-                    "$totalCount times ${if (range == "Week") "in the last 7 days" else "in the last 30 days"} · $avgCount per day",
+                    "$totalCount ${effectiveUnit(item)} ${if (range == "Week") "in the last 7 days" else "in the last 30 days"} · $avgCount ${effectiveUnit(item)} per day",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -3202,6 +3264,7 @@ fun PlacesPage(
     locationStatus: String,
     onCheckNow: () -> Unit,
     onAddPlace: (Place) -> Unit,
+    onEditPlace: (Place, Place) -> Unit,
     onDeletePlace: (Place) -> Unit
 ) {
     val context = LocalContext.current
@@ -3212,6 +3275,7 @@ fun PlacesPage(
     var selectedTask by remember { mutableStateOf(taskNames.firstOrNull() ?: "") }
     var pendingAction by remember { mutableStateOf("") }
     var placeToDelete by remember { mutableStateOf<Place?>(null) }
+    var placeToEdit by remember { mutableStateOf<Place?>(null) }
     var linkText by remember { mutableStateOf("") }
     var linkMessage by remember { mutableStateOf("") }
     var fillingLink by remember { mutableStateOf(false) }
@@ -3549,10 +3613,27 @@ fun PlacesPage(
         places.forEach { place ->
             PlaceRow(
                 place = place,
-                onLongPress = { placeToDelete = place }
+                onLongPress = { placeToEdit = place }
             )
             Spacer(Modifier.height(8.dp))
         }
+    }
+
+    val itemToEdit = placeToEdit
+    if (itemToEdit != null) {
+        EditPlaceDialog(
+            place = itemToEdit,
+            taskNames = taskNames,
+            onDismiss = { placeToEdit = null },
+            onSave = { updated ->
+                onEditPlace(itemToEdit, updated)
+                placeToEdit = null
+            },
+            onDelete = {
+                placeToDelete = itemToEdit
+                placeToEdit = null
+            }
+        )
     }
 
     val itemToDelete = placeToDelete
@@ -3600,10 +3681,173 @@ fun PlaceRow(place: Place, onLongPress: () -> Unit) {
                 )
             }
             Text(
-                "Hold to remove",
+                "Hold to edit",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+// Edit a saved place: name, coordinates, radius, linked task.
+// Hold a saved place to open this. Remove lives inside, like tasks.
+@Composable
+fun EditPlaceDialog(
+    place: Place,
+    taskNames: List<String>,
+    onDismiss: () -> Unit,
+    onSave: (Place) -> Unit,
+    onDelete: () -> Unit
+) {
+    val context = LocalContext.current
+    var nameText by remember { mutableStateOf(place.name) }
+    var latText by remember { mutableStateOf(place.lat.toString()) }
+    var lngText by remember { mutableStateOf(place.lng.toString()) }
+    var radiusText by remember { mutableStateOf(place.radius.toString()) }
+    var selectedTask by remember { mutableStateOf(place.task) }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            getCurrentLocation(context) { loc ->
+                if (loc != null) {
+                    latText = loc.latitude.toString()
+                    lngText = loc.longitude.toString()
+                }
+            }
+        }
+    }
+    Dialog(onDismissRequest = onDismiss) {
+        AnimatedVisibility(
+            visible = true,
+            enter = fadeIn() + scaleIn(initialScale = 0.85f),
+            exit = fadeOut() + scaleOut(targetScale = 0.85f)
+        ) {
+            Card(shape = RoundedCornerShape(24.dp)) {
+                Column(Modifier.padding(20.dp)) {
+                    Text("Edit place", style = MaterialTheme.typography.titleLarge)
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = nameText,
+                        onValueChange = { nameText = it },
+                        label = { Text("Place name") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row {
+                        OutlinedTextField(
+                            value = latText,
+                            onValueChange = { latText = it },
+                            label = { Text("Latitude") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedTextField(
+                            value = lngText,
+                            onValueChange = { lngText = it },
+                            label = { Text("Longitude") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = radiusText,
+                            onValueChange = { radiusText = it.filter { c -> c.isDigit() } },
+                            label = { Text("Radius (m)") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(onClick = {
+                            if (hasLocationPermission(context)) {
+                                getCurrentLocation(context) { loc ->
+                                    if (loc != null) {
+                                        latText = loc.latitude.toString()
+                                        lngText = loc.longitude.toString()
+                                    }
+                                }
+                            } else {
+                                launcher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                )
+                            }
+                        }) {
+                            Text("Use my location")
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text("Check in to:", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        taskNames.forEach { t ->
+                            DayChip(
+                                label = t,
+                                selected = t == selectedTask,
+                                onClick = { selectedTask = t }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = onDelete,
+                                colors = ButtonDefaults.textButtonColors(contentColor = LogoRed)
+                            ) { Text("Remove") }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(onClick = onDismiss) { Text("Cancel") }
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = {
+                                    val lat = latText.toDoubleOrNull()
+                                    val lng = lngText.toDoubleOrNull()
+                                    val radius = radiusText.toIntOrNull() ?: place.radius
+                                    if (nameText.isNotBlank() && lat != null &&
+                                        lng != null && selectedTask.isNotBlank()
+                                    ) {
+                                        onSave(
+                                            place.copy(
+                                                name = nameText.trim(),
+                                                lat = lat,
+                                                lng = lng,
+                                                radius = radius,
+                                                task = selectedTask
+                                            )
+                                        )
+                                    }
+                                },
+                                enabled = nameText.isNotBlank() &&
+                                    latText.toDoubleOrNull() != null &&
+                                    lngText.toDoubleOrNull() != null &&
+                                    selectedTask.isNotBlank(),
+                                colors = ButtonDefaults.buttonColors(containerColor = LogoTeal)
+                            ) { Text("Save") }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -3733,7 +3977,7 @@ fun ContactPage(
         }
         Spacer(Modifier.height(24.dp))
         Text(
-            "Version 1.0.3",
+            "Version 1.0.7",
             modifier = Modifier.fillMaxWidth(),
             textAlign = TextAlign.Center,
             style = MaterialTheme.typography.bodyMedium,

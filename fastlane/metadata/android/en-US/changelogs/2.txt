@@ -1,0 +1,5 @@
+Trackero v1.0.7 - final update.
+
+Counter units (sleep counts in hours), editable saved places, more reliable background place check-in and reminders, Stats cleanup.
+
+Fully offline habit tracker: check-ins, prayers, steps, mood, GPS check-in, widget, backup/restore. No account, no ads, no trackers.

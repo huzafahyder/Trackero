@@ -35,6 +35,14 @@ The splash screen uses **Poppins** (Bold + Medium). Download them free from [Goo
 
 Grab the APK from the [latest Release](../../releases) and install it on your phone. Or open this project in Android Studio and press **Run**.
 
+### Get updates with Obtainium
+
+[Obtainium](https://github.com/ImranR98/Obtainium) is a free app that watches GitHub releases and updates apps for you, store-style — no account needed. Add Trackero once and every new release shows up as an update:
+
+[![Add to Obtainium](https://img.shields.io/badge/Obtainium-Add%20Trackero-2ea44f)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/huzafahyder/Trackero)
+
+Or in Obtainium tap **Add App** and paste: `https://github.com/huzafahyder/Trackero`
+
 ## Status
 
 Version 1.0.7 — in daily testing on a real phone.

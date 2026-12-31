@@ -53,6 +53,16 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+        <!-- Proximity alerts: Android itself fires this when you
+             enter a saved place, even with the app closed. -->
+        <receiver android:name=".ProximityReceiver" android:exported="false" />
+        <!-- Step-service watchdog: restarts all-day step counting
+             after a reboot or if the phone killed the service. -->
+        <receiver android:name=".StepWatchdogReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
         <!-- Per-habit reminders. Reschedules itself after a reboot. -->
         <receiver android:name=".TaskReminderReceiver" android:exported="false">
             <intent-filter>

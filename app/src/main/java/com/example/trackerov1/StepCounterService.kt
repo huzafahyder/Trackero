@@ -12,7 +12,9 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import java.util.TimeZone
 
 // Counts your steps all day, even when the app is closed.
@@ -93,19 +95,64 @@ class StepCounterService : Service(), SensorEventListener {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         stepSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
         if (stepSensor != null) {
-            sensorManager?.registerListener(
-                this, stepSensor, SensorManager.SENSOR_DELAY_NORMAL
-            )
+            registerStepListener()
         } else {
             // No step sensor on this phone — nothing to count.
             stopSelf()
             return START_NOT_STICKY
         }
+        // Arm the watchdog so if the phone kills this service in
+        // the background, it gets restarted within 30 minutes.
+        scheduleStepWatchdog(this)
         return START_STICKY
+    }
+
+    // Registers for step updates. Unregisters first so a restart
+    // can never stack duplicate listeners, and retries once after
+    // a few seconds if the phone refuses the first registration
+    // (which otherwise left counting silently dead).
+    private fun registerStepListener() {
+        val sm = sensorManager ?: return
+        val sensor = stepSensor ?: return
+        try {
+            sm.unregisterListener(this)
+        } catch (e: Exception) {
+            // Wasn't registered — fine.
+        }
+        val ok = try {
+            sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+        } catch (e: Exception) {
+            false
+        }
+        if (!ok) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                try {
+                    sm.registerListener(
+                        this, sensor, SensorManager.SENSOR_DELAY_NORMAL
+                    )
+                } catch (e: Exception) {
+                    // Watchdog will restart the service later.
+                }
+            }, 5000)
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swiped away from recents: some phones kill the service
+        // here. Ask the watchdog to bring it back in a minute.
+        if (isRunning(this)) {
+            scheduleStepWatchdog(this, delayMinutes = 1)
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         sensorManager?.unregisterListener(this)
+        // If counting is still meant to be on, this destroy wasn't
+        // the user turning it off — get the watchdog to revive us.
+        if (isRunning(this)) {
+            scheduleStepWatchdog(this, delayMinutes = 1)
+        }
         super.onDestroy()
     }
 

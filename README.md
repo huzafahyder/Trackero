@@ -7,7 +7,7 @@ A habit tracker for Android — fully offline, dark UI, built with Kotlin + Jetp
 ## What it does
 
 - **Today screen** — check in tasks, prayers, and steps for the day, with a progress header
-- **Stats** — week/month graphs, completion ring, per-habit bars, steps history
+- **Stats** — week/month graphs with history navigation (go back week by week), completion ring, per-habit bars, steps and mood history
 - **Counters** — any task can count per day with its own unit (hours of sleep, litres of water), with its own graph in Stats
 - **Per-day scheduling** — tasks only on the days they apply to, so a weekend off never breaks a streak
 - **Skip a day** — a skipped day is neutral: no streak break, no completion penalty
@@ -45,7 +45,7 @@ Or in Obtainium tap **Add App** and paste: `https://github.com/huzafahyder/Track
 
 ## Status
 
-Version 1.0.7 — in daily testing on a real phone.
+Version 1.0.8 — in daily testing on a real phone.
 
 Built by [Huzafa Hyder](https://www.linkedin.com/in/huzafa-hyder).
 

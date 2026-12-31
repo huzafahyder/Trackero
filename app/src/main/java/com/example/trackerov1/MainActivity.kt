@@ -273,12 +273,14 @@ fun getCurrentLocation(
     val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     val lastKnown = bestLastKnownLocation(context)
     val freshEnough = lastKnown != null &&
-        System.currentTimeMillis() - lastKnown.time < 2 * 60 * 1000L
+        System.currentTimeMillis() - lastKnown.time < 2 * 60 * 1000L &&
+        (!lastKnown.hasAccuracy() || lastKnown.accuracy <= 50f)
     if (freshEnough) {
         onLocation(lastKnown)
         return
     }
     var done = false
+    var bestFix: Location? = null
     val handler = Handler(Looper.getMainLooper())
     var listener: LocationListener? = null
     fun finish(loc: Location?) {
@@ -293,11 +295,25 @@ fun getCurrentLocation(
                 // Already removed.
             }
         }
-        onLocation(loc ?: lastKnown)
+        onLocation(loc ?: bestFix ?: lastKnown)
     }
     val locListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            finish(location)
+            // Keep the most accurate fix seen. A fuzzy first fix
+            // (often the network provider, hundreds of meters off)
+            // used to end the check immediately and could say
+            // "at work" from home — now we wait for a fix accurate
+            // to 30 m or better, or use the best one at timeout.
+            val best = bestFix
+            if (best == null ||
+                (location.hasAccuracy() && (!best.hasAccuracy() ||
+                    location.accuracy < best.accuracy))
+            ) {
+                bestFix = location
+            }
+            if (!location.hasAccuracy() || location.accuracy <= 30f) {
+                finish(location)
+            }
         }
 
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
@@ -325,13 +341,18 @@ fun getCurrentLocation(
     handler.postDelayed({ finish(null) }, timeoutMs)
 }
 
-// True when the location is inside the place's radius. The GPS
-// accuracy counts a little (up to 50 m) so a slightly fuzzy fix
-// indoors still counts. It only ever asks — never checks in silently.
+// True when the location is inside the place's radius.
+// A fix whose accuracy is worse than 50 m is too fuzzy to trust —
+// it can put you "at work" while you're at home — so it never
+// triggers. A small accuracy margin (up to 25 m) still counts so a
+// slightly fuzzy indoor fix works, but the margin alone can no
+// longer pull a clearly-outside point inside.
+// It only ever asks — never checks in silently.
 fun isNearPlace(loc: Location, place: Place): Boolean {
+    if (loc.hasAccuracy() && loc.accuracy > 50f) return false
     val results = FloatArray(1)
     Location.distanceBetween(loc.latitude, loc.longitude, place.lat, place.lng, results)
-    val margin = if (loc.hasAccuracy()) loc.accuracy.coerceAtMost(50f) else 0f
+    val margin = if (loc.hasAccuracy()) loc.accuracy.coerceAtMost(25f) else 0f
     return results[0] <= place.radius + margin
 }
 
@@ -791,8 +812,112 @@ fun setBackgroundCheck(context: Context, enabled: Boolean) {
     )
     if (enabled) {
         scheduleNextBackgroundCheck(context)
+        registerProximityAlerts(context)
     } else {
         am.cancel(pi)
+        removeProximityAlerts(context)
+    }
+}
+
+// ---- Proximity alerts: the phone itself watches each saved place ----
+// The 15-minute alarm chain can be held back by the phone, which is
+// why the "you're near work" prompt often only appeared when the app
+// was opened. A proximity alert is managed by Android itself and
+// fires the moment you enter a place's radius, app closed or not.
+// The alarm chain stays as a backup. Fully offline, no Play Services.
+
+fun proximityIntent(context: Context, placeName: String): PendingIntent {
+    val intent = Intent(context, ProximityReceiver::class.java).apply {
+        action = "com.example.trackerov1.PROXIMITY"
+        putExtra("place", placeName)
+    }
+    // FLAG_MUTABLE is required on Android 12+ so the system can add
+    // its "entering" extra to the intent it delivers.
+    val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        PendingIntent.FLAG_MUTABLE
+    } else {
+        0
+    }
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag
+    return PendingIntent.getBroadcast(context, placeName.hashCode(), intent, flags)
+}
+
+// (Re)registers one proximity alert per saved place. Safe to call
+// any time: old alerts are removed first. Does nothing when the
+// background check is off or background location isn't allowed.
+fun registerProximityAlerts(context: Context) {
+    removeProximityAlerts(context)
+    val prefs = context.getSharedPreferences("trackero", Context.MODE_PRIVATE)
+    if (!prefs.getBoolean("bg_check", false)) return
+    if (!hasLocationPermission(context) || !hasBackgroundLocationPermission(context)) return
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    val names = mutableSetOf<String>()
+    for (place in loadPlaces(context)) {
+        try {
+            lm.addProximityAlert(
+                place.lat, place.lng, place.radius.toFloat(), -1L,
+                proximityIntent(context, place.name)
+            )
+            names.add(place.name)
+        } catch (e: SecurityException) {
+            // Location permission was taken away — skip quietly.
+        } catch (e: IllegalArgumentException) {
+            // Bad coordinates — skip this place.
+        }
+    }
+    prefs.edit().putStringSet("proximity_places", names).apply()
+}
+
+// Removes every proximity alert we registered earlier.
+fun removeProximityAlerts(context: Context) {
+    val prefs = context.getSharedPreferences("trackero", Context.MODE_PRIVATE)
+    val names = prefs.getStringSet("proximity_places", emptySet()) ?: emptySet()
+    if (names.isEmpty()) return
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    for (name in names) {
+        try {
+            lm.removeProximityAlert(proximityIntent(context, name))
+        } catch (e: SecurityException) {
+            // No permission — nothing we can remove.
+        }
+    }
+    prefs.edit().putStringSet("proximity_places", emptySet()).apply()
+}
+
+// Fires when Android thinks you entered a saved place. The alert
+// alone can be fuzzy, so it verifies with a fresh, accurate fix
+// before notifying — and still only asks, never checks in silently.
+class ProximityReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val entering = intent.getBooleanExtra(
+            LocationManager.KEY_PROXIMITY_ENTERING, false
+        )
+        if (!entering) return
+        val prefs = context.getSharedPreferences("trackero", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("bg_check", false)) return
+        val name = intent.getStringExtra("place") ?: return
+        val place = loadPlaces(context).firstOrNull { it.name == name } ?: return
+        val today = todayDay()
+        if (place.lastAskedDay == today) return
+        val notified = prefs.getStringSet("notified_places", emptySet())
+            ?.toMutableSet() ?: mutableSetOf()
+        val key = "${place.name}|$today"
+        if (key in notified) return
+        val pending = goAsync()
+        getCurrentLocation(context, timeoutMs = 8000) { loc ->
+            try {
+                if (loc != null &&
+                    System.currentTimeMillis() - loc.time < 10 * 60 * 1000L &&
+                    isNearPlace(loc, place)
+                ) {
+                    showNearPlaceNotification(context, place)
+                    notified.add(key)
+                    prefs.edit().putStringSet("notified_places", notified).apply()
+                }
+            } finally {
+                pending.finish()
+            }
+        }
     }
 }
 
@@ -832,6 +957,8 @@ class LocationCheckReceiver : BroadcastReceiver() {
         // After a reboot, start the background check again if it was on.
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
             if (prefs.getBoolean("bg_check", false)) {
+                // Restarts the alarm chain and re-registers the
+                // proximity alerts (Android forgets them on reboot).
                 setBackgroundCheck(context, true)
             }
             return
@@ -884,6 +1011,56 @@ fun hasActivityRecognitionPermission(context: Context): Boolean {
         ) == PackageManager.PERMISSION_GRANTED
     } else {
         true
+    }
+}
+
+// ---- Step-service watchdog ----
+// Samsung (and Android itself) sometimes kills the step foreground
+// service in the background, and then steps silently stop counting.
+// This exact-alarm chain checks every 30 minutes and restarts the
+// service if it should be on. Each check schedules the next one,
+// like the prayer and place-check chains.
+
+fun scheduleStepWatchdog(context: Context, delayMinutes: Long = 30) {
+    val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    val intent = Intent(context, StepWatchdogReceiver::class.java)
+    val pi = PendingIntent.getBroadcast(
+        context, 2001, intent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+    val trigger = System.currentTimeMillis() + delayMinutes * 60 * 1000L
+    try {
+        if (canScheduleExactAlarms(context)) {
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
+        } else {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
+        }
+    } catch (e: SecurityException) {
+        // Exact alarms not allowed — the inexact fallback above is
+        // only reached when canScheduleExactAlarms said yes, so this
+        // is just belt and braces. Never crash over an alarm.
+        try {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
+        } catch (e2: Exception) {
+            // Give up quietly; opening the app re-arms everything.
+        }
+    }
+}
+
+class StepWatchdogReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val prefs = context.getSharedPreferences("trackero", Context.MODE_PRIVATE)
+        // Only keep the service alive if the user turned all-day
+        // counting on (the service marks itself on when it starts).
+        if (!prefs.getBoolean("step_service_on", false)) return
+        if (!hasActivityRecognitionPermission(context)) return
+        // BOOT_COMPLETED is one of Android's exemptions that allows
+        // starting a foreground service from the background, and
+        // StepCounterService.start already swallows any failure —
+        // so this can never crash the app, worst case counting
+        // resumes when the app is next opened.
+        StepCounterService.start(context)
+        scheduleStepWatchdog(context)
     }
 }
 
@@ -1158,6 +1335,14 @@ class MainActivity : ComponentActivity() {
         if (bootPrefs.getBoolean("bg_check", false)) setBackgroundCheck(this, true)
         schedulePrayerAlarms(this)
         scheduleAllTaskReminders(this)
+        // Same self-heal for all-day steps: if counting was on,
+        // make sure the service and its watchdog are alive.
+        if (bootPrefs.getBoolean("step_service_on", false) &&
+            hasActivityRecognitionPermission(this)
+        ) {
+            StepCounterService.start(this)
+            scheduleStepWatchdog(this)
+        }
         setContent {
             // Dark UI, always on.
             Trackerov1Theme(darkTheme = true) {
@@ -1192,7 +1377,13 @@ class MainActivity : ComponentActivity() {
                     }
                     persistMoods()
                 }
-                val persistPlaces = { savePlaces(this@MainActivity, places) }
+                val persistPlaces = {
+                    savePlaces(this@MainActivity, places)
+                    // Places changed — refresh the proximity alerts
+                    // so they watch the new list (no-op if the
+                    // background check is off).
+                    registerProximityAlerts(this@MainActivity)
+                }
 
                 var nearbyPlace by remember { mutableStateOf<Place?>(null) }
                 var locationStatus by remember { mutableStateOf("") }
@@ -1335,6 +1526,13 @@ class MainActivity : ComponentActivity() {
                     selectedDay = today
                     if (prayerRemindersOn) schedulePrayerAlarms(context) else cancelPrayerAlarms(context)
                     scheduleAllTaskReminders(context)
+                    // Restored places / bg_check setting: re-arm the
+                    // background chain and proximity alerts to match.
+                    if (trackeroPrefs.getBoolean("bg_check", false)) {
+                        setBackgroundCheck(context, true)
+                    } else {
+                        setBackgroundCheck(context, false)
+                    }
                     TrackeroWidgetProvider.refreshAll(context)
                     backupMessage = "Backup restored ✓"
                 }
@@ -1482,7 +1680,12 @@ class MainActivity : ComponentActivity() {
                     } else {
                         locationStatus = "Checking your location..."
                         getCurrentLocation(context) { loc ->
-                            if (loc == null) {
+                            if (loc == null ||
+                                System.currentTimeMillis() - loc.time >= 10 * 60 * 1000L
+                            ) {
+                                // No fix, or only a stale one — a stale
+                                // fix says where you were, not where
+                                // you are, and caused false "near work".
                                 locationStatus = "Couldn't get your location. Turn on GPS and try again."
                             } else {
                                 var found: Place? = null
@@ -1770,7 +1973,7 @@ fun MainScreen(
                     moodByDay = moodByDay,
                     onSetMood = onSetMood
                 )
-                1 -> StatsPage(items = items, stepsByDay = stepsByDay)
+                1 -> StatsPage(items = items, stepsByDay = stepsByDay, moodByDay = moodByDay)
                 2 -> PlacesPage(
                     places = places,
                     taskNames = items.filter { it.category == "task" }.map { it.name },
@@ -2905,12 +3108,32 @@ fun DayChip(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 // Second tab: graphs and numbers.
+// Short date for the Stats range label, e.g. "25 Dec".
+fun statsDateText(day: Long): String {
+    val offset = TimeZone.getDefault().getOffset(System.currentTimeMillis()).toLong()
+    val millis = day * 86400000L - offset
+    return SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(millis))
+}
+
 @Composable
-fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
+fun StatsPage(
+    items: List<CheckItem>,
+    stepsByDay: Map<Long, Int>,
+    moodByDay: Map<Long, Int>
+) {
     var range by remember { mutableStateOf("Week") }
+    // How many periods back we're looking (0 = current week/month).
+    var offset by remember { mutableStateOf(0) }
     val today = todayDay()
-    val daysBack = if (range == "Week") 6 else 29
-    val from = today - daysBack
+    val periodDays = if (range == "Week") 7 else 28
+    val end = today - offset.toLong() * periodDays
+    val from = end - (periodDays - 1)
+    val daysBack = periodDays - 1
+    val rangeText = when {
+        offset == 0 && range == "Week" -> "in the last 7 days"
+        offset == 0 -> "in the last 4 weeks"
+        else -> "from ${statsDateText(from)} to ${statsDateText(end)}"
+    }
 
     Column(
         modifier = Modifier
@@ -2918,10 +3141,45 @@ fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
             .verticalScroll(rememberScrollState())
             .padding(16.dp)
     ) {
-        // Week / Month switch.
+        // Week / Month switch. Switching jumps back to now.
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("Week", "Month").forEach { r ->
-                DayChip(label = r, selected = r == range, onClick = { range = r })
+                DayChip(
+                    label = r,
+                    selected = r == range,
+                    onClick = { range = r; offset = 0 }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        // Period navigation: ‹ goes further back, › comes forward
+        // again and is disabled on the current period.
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = { offset += 1 }) {
+                Text("‹", fontSize = 22.sp)
+            }
+            Text(
+                "${statsDateText(from)} – ${statsDateText(end)}",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+                textAlign = TextAlign.Center
+            )
+            TextButton(onClick = { if (offset > 0) offset -= 1 }, enabled = offset > 0) {
+                Text("›", fontSize = 22.sp)
+            }
+        }
+        if (offset > 0) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                TextButton(onClick = { offset = 0 }) {
+                    Text("Back to now")
+                }
             }
         }
 
@@ -2929,17 +3187,17 @@ fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
         SectionTitle("Check-ins", LogoTeal)
         Spacer(Modifier.height(8.dp))
         if (range == "Week") {
-            WeekBars(items)
+            WeekBars(items, end)
         } else {
-            MonthBars(items)
+            MonthBars(items, end)
         }
 
         Spacer(Modifier.height(20.dp))
         SectionTitle("Completion", LogoOrange)
         Spacer(Modifier.height(8.dp))
         // Overall completion ring for this range.
-        val totalDone = items.sumOf { countInRange(it.checkedDays, from, today) }
-        val totalApplicable = items.sumOf { applicableDaysInRange(it, from, today) }
+        val totalDone = items.sumOf { countInRange(it.checkedDays, from, end) }
+        val totalApplicable = items.sumOf { applicableDaysInRange(it, from, end) }
         val overallPct = if (totalApplicable == 0) 0 else totalDone * 100 / totalApplicable
         val overallProgress = if (totalApplicable == 0) 0f else totalDone / totalApplicable.toFloat()
         Row(
@@ -2979,7 +3237,7 @@ fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
                     style = MaterialTheme.typography.titleMedium
                 )
                 Text(
-                    if (range == "Week") "in the last 7 days" else "in the last 30 days",
+                    rangeText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -2987,8 +3245,8 @@ fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
         }
         Spacer(Modifier.height(16.dp))
         items.forEach { item ->
-            val done = countInRange(item.checkedDays, from, today)
-            val total = applicableDaysInRange(item, from, today)
+            val done = countInRange(item.checkedDays, from, end)
+            val total = applicableDaysInRange(item, from, end)
             CompletionRow(item.name, done, total)
             Spacer(Modifier.height(10.dp))
         }
@@ -2997,15 +3255,38 @@ fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
         SectionTitle("Steps", LogoRed)
         Spacer(Modifier.height(8.dp))
         if (range == "Week") {
-            WeekStepsBars(stepsByDay)
+            WeekStepsBars(stepsByDay, end)
         } else {
-            MonthStepsBars(stepsByDay)
+            MonthStepsBars(stepsByDay, end)
         }
         Spacer(Modifier.height(8.dp))
-        val totalSteps = (from..today).sumOf { stepsByDay[it] ?: 0 }
-        val avgSteps = if (daysBack + 1 == 0) 0 else totalSteps / (daysBack + 1)
+        val totalSteps = (from..end).sumOf { stepsByDay[it] ?: 0 }
+        val avgSteps = totalSteps / (daysBack + 1)
         Text(
-            "$totalSteps steps ${if (range == "Week") "in the last 7 days" else "in the last 30 days"} · $avgSteps per day",
+            "$totalSteps steps $rangeText · $avgSteps per day",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        // Mood for the viewed period, so old weeks are visible too.
+        Spacer(Modifier.height(20.dp))
+        SectionTitle("Mood", LogoOrange)
+        Spacer(Modifier.height(8.dp))
+        if (range == "Week") {
+            MoodGraph(moodByDay = moodByDay, today = end, highlightDay = today)
+        } else {
+            MonthMoodBars(moodByDay, end)
+        }
+        Spacer(Modifier.height(8.dp))
+        val moodsInRange = (from..end).mapNotNull { moodByDay[it] }
+        Text(
+            if (moodsInRange.isEmpty()) {
+                "No mood logged $rangeText"
+            } else {
+                val avgMood = moodsInRange.average()
+                val avgFace = MoodFaces[avgMood.toInt().coerceIn(1, 5) - 1]
+                "Average mood $rangeText: $avgFace (${"%.1f".format(avgMood)} of 5)"
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -3020,15 +3301,15 @@ fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
                 Text(item.name, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
                 if (range == "Week") {
-                    WeekCounterBars(item)
+                    WeekCounterBars(item, end)
                 } else {
-                    MonthCounterBars(item)
+                    MonthCounterBars(item, end)
                 }
                 Spacer(Modifier.height(8.dp))
-                val totalCount = (from..today).sumOf { item.counts[it] ?: 0 }
-                val avgCount = if (daysBack + 1 == 0) 0 else totalCount / (daysBack + 1)
+                val totalCount = (from..end).sumOf { item.counts[it] ?: 0 }
+                val avgCount = totalCount / (daysBack + 1)
                 Text(
-                    "$totalCount ${effectiveUnit(item)} ${if (range == "Week") "in the last 7 days" else "in the last 30 days"} · $avgCount ${effectiveUnit(item)} per day",
+                    "$totalCount ${effectiveUnit(item)} $rangeText · $avgCount ${effectiveUnit(item)} per day",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -3041,9 +3322,8 @@ fun StatsPage(items: List<CheckItem>, stepsByDay: Map<Long, Int>) {
 // 7 bars, one per day for the last 7 days, showing steps.
 // Scale: the 10,000-step goal, or the best day if higher.
 @Composable
-fun WeekStepsBars(stepsByDay: Map<Long, Int>) {
-    val today = todayDay()
-    val days = (6 downTo 0).map { today - it }
+fun WeekStepsBars(stepsByDay: Map<Long, Int>, endDay: Long) {
+    val days = (6 downTo 0).map { endDay - it }
     val counts = days.map { stepsByDay[it] ?: 0 }
     val best = counts.maxOrNull() ?: 0
     Bars(counts, days.map { DAY_LABELS[((it + 4) % 7).toInt()] }, maxOf(10000, best), LogoRed)
@@ -3052,10 +3332,9 @@ fun WeekStepsBars(stepsByDay: Map<Long, Int>) {
 // 4 bars, one per week for the last 4 weeks, showing total steps.
 // Scale: 7 days x 10,000 goal, or the best week if higher.
 @Composable
-fun MonthStepsBars(stepsByDay: Map<Long, Int>) {
-    val today = todayDay()
+fun MonthStepsBars(stepsByDay: Map<Long, Int>, endDay: Long) {
     val counts = (3 downTo 0).map { w ->
-        val end = today - 7L * w
+        val end = endDay - 7L * w
         val start = end - 6
         (start..end).sumOf { stepsByDay[it] ?: 0 }
     }
@@ -3066,9 +3345,8 @@ fun MonthStepsBars(stepsByDay: Map<Long, Int>) {
 // 7 bars, one per day for the last 7 days, showing a counter task's count.
 // Scale: the best day in the range.
 @Composable
-fun WeekCounterBars(item: CheckItem) {
-    val today = todayDay()
-    val days = (6 downTo 0).map { today - it }
+fun WeekCounterBars(item: CheckItem, endDay: Long) {
+    val days = (6 downTo 0).map { endDay - it }
     val counts = days.map { item.counts[it] ?: 0 }
     val best = counts.maxOrNull() ?: 0
     Bars(counts, days.map { DAY_LABELS[((it + 4) % 7).toInt()] }, maxOf(1, best), LogoOrange)
@@ -3077,10 +3355,9 @@ fun WeekCounterBars(item: CheckItem) {
 // 4 bars, one per week for the last 4 weeks, showing a counter task's total.
 // Scale: the best week in the range.
 @Composable
-fun MonthCounterBars(item: CheckItem) {
-    val today = todayDay()
+fun MonthCounterBars(item: CheckItem, endDay: Long) {
     val counts = (3 downTo 0).map { w ->
-        val end = today - 7L * w
+        val end = endDay - 7L * w
         val start = end - 6
         (start..end).sumOf { item.counts[it] ?: 0 }
     }
@@ -3102,7 +3379,7 @@ val MoodColors = listOf(
 
 // 7-day mood graph: one bar per day, height and colour by mood.
 @Composable
-fun MoodGraph(moodByDay: Map<Long, Int>, today: Long) {
+fun MoodGraph(moodByDay: Map<Long, Int>, today: Long, highlightDay: Long = today) {
     val days = (6 downTo 0).map { today - it }
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -3111,7 +3388,7 @@ fun MoodGraph(moodByDay: Map<Long, Int>, today: Long) {
     ) {
         days.forEach { day ->
             val mood = moodByDay[day]
-            val isToday = day == today
+            val isToday = day == highlightDay
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.weight(1f)
@@ -3148,23 +3425,77 @@ fun MoodGraph(moodByDay: Map<Long, Int>, today: Long) {
 }
 
 @Composable
-fun WeekBars(items: List<CheckItem>) {
-    val today = todayDay()
-    val days = (6 downTo 0).map { today - it }
+fun WeekBars(items: List<CheckItem>, endDay: Long) {
+    val days = (6 downTo 0).map { endDay - it }
     val counts = days.map { d -> items.count { d in it.checkedDays } }
     Bars(counts, days.map { DAY_LABELS[((it + 4) % 7).toInt()] }, items.size)
 }
 
 // 4 bars, one per week for the last 4 weeks.
 @Composable
-fun MonthBars(items: List<CheckItem>) {
-    val today = todayDay()
+fun MonthBars(items: List<CheckItem>, endDay: Long) {
     val counts = (3 downTo 0).map { w ->
-        val end = today - 7L * w
+        val end = endDay - 7L * w
         val start = end - 6
         items.sumOf { countInRange(it.checkedDays, start, end) }
     }
     Bars(counts, listOf("W1", "W2", "W3", "W4"), items.size * 7)
+}
+
+// 4 bars, one per week, showing the average mood that week (1–5),
+// with the matching face above each bar. A week with no mood
+// logged shows a small grey stub and "–".
+@Composable
+fun MonthMoodBars(moodByDay: Map<Long, Int>, endDay: Long) {
+    val weeks = (3 downTo 0).map { w ->
+        val end = endDay - 7L * w
+        val start = end - 6
+        (start..end).mapNotNull { moodByDay[it] }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Bottom
+    ) {
+        weeks.forEachIndexed { i, moods ->
+            val avg = if (moods.isEmpty()) null else moods.average()
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    if (avg != null) {
+                        MoodFaces[avg.toInt().coerceIn(1, 5) - 1]
+                    } else "–",
+                    fontSize = 20.sp
+                )
+                Spacer(Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .width(28.dp)
+                        .height(
+                            if (avg != null) (90.dp * avg.toFloat() / 5f)
+                                .coerceAtLeast(14.dp)
+                            else 6.dp
+                        )
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (avg != null) {
+                                MoodColors[avg.toInt().coerceIn(1, 5) - 1]
+                            } else {
+                                Color.White.copy(alpha = 0.15f)
+                            }
+                        )
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "W${i + 1}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -3977,7 +4308,7 @@ fun ContactPage(
         }
         Spacer(Modifier.height(24.dp))
         Text(
-            "Version 1.0.7",
+            "Version 1.0.8",
             modifier = Modifier.fillMaxWidth(),
             textAlign = TextAlign.Center,
             style = MaterialTheme.typography.bodyMedium,

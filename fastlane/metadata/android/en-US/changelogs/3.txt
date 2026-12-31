@@ -1,0 +1,1 @@
+v1.0.8: step counting stays reliable in the background (watchdog revival + restart after reboot). Stats can now go back week by week or month by month, including a new Mood section. Location check-in: no more false prompts from fuzzy GPS, and background prompts fire on their own via proximity alerts.
